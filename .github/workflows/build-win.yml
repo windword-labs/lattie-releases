@@ -1,0 +1,233 @@
+name: Build Lattie Windows
+
+# 拉取私有仓库 windword-labs/lattie，构建 Windows x64（NSIS 安装包，不做代码签名），与 build-mac.yml 并列。
+# channel=beta（默认）：独立应用「Lattie Beta」（electron-builder.beta.yml），版本 <base>-beta.N，prerelease，通道文件 beta.yml
+# channel=stable：正式版「Lattie」（electron-builder.yml），版本取输入 version（X.Y.Z），tag vX.Y.Z，latest，通道文件 latest.yml
+# Windows 与 mac 共用同一个 tag / Release：Release 已存在（mac 先发）就只追加 Windows 附件，不存在就创建；绝不覆盖、不删除已有附件。
+#   beta 序号 beta 留空时 = 该 base 下已有的最大序号（即加入 mac 已创建的 Release）；Release 还不存在时必须显式给 beta（或先跑 mac）。
+# dry_run=true：只构建并把产物传为 workflow artifact，不创建 / 修改任何 Release（beta 序号缺省为 1，仅用于命名）。
+# 版本由 tag / 输入决定，不改 package.json；构建时注入 -c.extraMetadata.version 与 lattie-core 的 LATTIE_VERSION。
+run-name: Lattie Win ${{ github.event.client_payload.channel || inputs.channel || 'beta' }} ${{ github.event.client_payload.source_ref || inputs.source_ref || 'main' }}${{ inputs.dry_run && ' (dry run)' || '' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: lattie 源码分支 / tag / SHA
+        required: false
+        default: main
+        type: string
+      channel:
+        description: 发布通道
+        required: false
+        default: beta
+        type: choice
+        options: [beta, stable]
+      version:
+        description: 正式版版本号 X.Y.Z（channel=stable 时必填）
+        required: false
+        type: string
+      beta:
+        description: beta 序号（仅 beta 通道）；留空则加入该 base 已有的最新 beta Release
+        required: false
+        type: string
+      dry_run:
+        description: 只构建并上传 workflow artifact，不碰 Release
+        required: false
+        default: false
+        type: boolean
+  repository_dispatch:
+    types: [build-win, build-win-beta]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: lattie-win
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      SOURCE_REF: ${{ github.event.client_payload.source_ref || inputs.source_ref || 'main' }}
+      CHANNEL: ${{ github.event.client_payload.channel || inputs.channel || 'beta' }}
+      BETA_INPUT: ${{ github.event.client_payload.beta || inputs.beta }}
+      VERSION_INPUT: ${{ github.event.client_payload.version || inputs.version }}
+      DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
+      GH_TOKEN: ${{ github.token }}
+      # 不做代码签名：不让 electron-builder 去找证书
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - name: Check secrets
+        env:
+          PAT: ${{ secrets.PRIVATE_REPO_PAT }}
+        run: |
+          if [ -z "${PAT:-}" ]; then echo "missing secret: PRIVATE_REPO_PAT" >&2; exit 1; fi
+
+      - name: Checkout lattie
+        uses: actions/checkout@v4
+        with:
+          repository: windword-labs/lattie
+          token: ${{ secrets.PRIVATE_REPO_PAT }}
+          ref: ${{ env.SOURCE_REF }}
+          fetch-depth: 0
+          persist-credentials: false
+          path: source
+
+      - name: Resolve version
+        id: ver
+        working-directory: source
+        run: |
+          set -euo pipefail
+          SHA="$(git rev-parse HEAD)"
+          SHORT_SHA="$(git rev-parse --short=12 HEAD)"
+          case "$CHANNEL" in beta|stable) ;; *) echo "channel must be beta or stable" >&2; exit 1 ;; esac
+          if [ "$CHANNEL" = stable ]; then
+            [[ "${VERSION_INPUT:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "stable 需要输入 version（X.Y.Z），当前: '${VERSION_INPUT:-}'" >&2; exit 1; }
+            VERSION="$VERSION_INPUT"
+          else
+            # base 与 build-mac.yml 一致：最新正式版 tag 的下一个 patch；没有正式版时用 package.json 的 version（去掉后缀）
+            LATEST_STABLE="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 200 --json tagName --jq '.[].tagName' \
+              | sed -nE 's/^v([0-9]+\.[0-9]+\.[0-9]+)$/\1/p' | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)"
+            if [ -n "$LATEST_STABLE" ]; then
+              IFS=. read -r MA MI PA <<< "$LATEST_STABLE"
+              BASE="${MA}.${MI}.$((PA + 1))"
+            else
+              BASE="$(node -p "require('./apps/desktop/package.json').version" | sed -E 's/-.*$//')"
+            fi
+            if [ -n "${BETA_INPUT:-}" ]; then
+              [[ "$BETA_INPUT" =~ ^[1-9][0-9]*$ ]] || { echo "beta must be a positive integer" >&2; exit 1; }
+              N="$BETA_INPUT"
+            else
+              LAST="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 200 --json tagName --jq '.[].tagName' \
+                | sed -nE "s/^v${BASE//./\\.}-beta\.([0-9]+)$/\1/p" | sort -n | tail -1)"
+              if [ -z "$LAST" ]; then
+                if [ "$DRY_RUN" = true ]; then LAST=1
+                else echo "v${BASE}-beta.* 还没有 Release：先跑 build-mac.yml，或显式给 beta 序号" >&2; exit 1; fi
+              fi
+              N="$LAST"
+            fi
+            VERSION="${BASE}-beta.${N}"
+          fi
+          # 同一 Release 上已有 Windows 附件就拒绝（不重复发版）
+          if [ "$DRY_RUN" != true ] && gh release view "v${VERSION}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            WIN="$(gh release view "v${VERSION}" --repo "$GITHUB_REPOSITORY" --json assets --jq '[.assets[].name | select(endswith("-setup.exe"))] | length')"
+            if [ "$WIN" != 0 ]; then echo "release v${VERSION} 已有 Windows 附件" >&2; exit 1; fi
+          fi
+          if [ "$CHANNEL" = beta ]; then
+            test -f apps/desktop/electron-builder.beta.yml || { echo "源码缺少 apps/desktop/electron-builder.beta.yml" >&2; exit 1; }
+            CONFIG=electron-builder.beta.yml; PREFIX=Lattie-Beta; NAME="Lattie Beta"; YML=beta.yml
+          else
+            CONFIG=electron-builder.yml; PREFIX=Lattie; NAME="Lattie"; YML=latest.yml
+          fi
+          {
+            echo "sha=$SHA"
+            echo "short_sha=$SHORT_SHA"
+            echo "version=$VERSION"
+            echo "config=$CONFIG"
+            echo "prefix=$PREFIX"
+            echo "name=$NAME"
+            echo "yml=$YML"
+          } >> "$GITHUB_OUTPUT"
+          echo "Building ${NAME} ${VERSION} (${CHANNEL}, win x64, dry_run=${DRY_RUN}) from ${SHA}"
+
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: source/package.json
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: source/apps/core/go.mod
+          cache-dependency-path: source/apps/core/go.sum
+
+      - name: Install dependencies
+        working-directory: source
+        run: pnpm install --frozen-lockfile
+
+      - name: Build
+        working-directory: source/apps/desktop
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          CONFIG: ${{ steps.ver.outputs.config }}
+          SHORT_SHA: ${{ steps.ver.outputs.short_sha }}
+          NODE_OPTIONS: --max-old-space-size=4096
+        run: |
+          set -euo pipefail
+          pnpm run typecheck
+          pnpm exec electron-vite build
+          # Go 核心：原生构建 windows/amd64 的 core-bin/lattie-core.exe，由 win.extraResources 放进 resources/bin
+          LATTIE_VERSION="${VERSION}" LATTIE_COMMIT="${SHORT_SHA}" node scripts/build-core.mjs
+          ./core-bin/lattie-core.exe --version | tee core-version.txt
+          grep -q -- "${VERSION}" core-version.txt
+          # beta 构建写入 publish.channel=beta：生成 beta.yml，且 app-update.yml 带 channel: beta；stable 生成 latest.yml
+          EXTRA=()
+          if [ "$CHANNEL" = beta ]; then EXTRA+=(-c.publish.channel=beta); fi
+          pnpm exec electron-builder --win --x64 --publish never --config "${CONFIG}" \
+            -c.extraMetadata.version="${VERSION}" ${EXTRA[@]+"${EXTRA[@]}"}
+
+      - name: Collect and verify artifacts
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          PREFIX: ${{ steps.ver.outputs.prefix }}
+          YML: ${{ steps.ver.outputs.yml }}
+        run: |
+          set -euo pipefail
+          D="source/apps/desktop/dist"
+          ls -la "$D"
+          mkdir -p out
+          cp "$D/${PREFIX}-${VERSION}-x64-setup.exe" "$D/${PREFIX}-${VERSION}-x64-setup.exe.blockmap" "$D/$YML" out/
+          # electron-updater 按 yml 里的 url 下载附件：必须与实际上传的文件名完全一致
+          for f in $(sed -nE 's/^ *(- )?(url|path): (.+)$/\3/p' "out/$YML" | sort -u); do
+            test -f "out/$f" || { echo "yml 引用的 $f 不在附件中" >&2; exit 1; }
+          done
+          grep -q "^version: ${VERSION}$" "out/$YML"
+          # 未签名：app-update.yml 不得带 publisherName（否则 electron-updater 会校验签名而拒绝更新）
+          U="$D/win-unpacked/resources/app-update.yml"
+          cat "$U"
+          if grep -q publisherName "$U"; then echo "app-update.yml 不应含 publisherName" >&2; exit 1; fi
+          if [ "$CHANNEL" = beta ]; then grep -q '^channel: beta$' "$U"; fi
+          "$D/win-unpacked/resources/bin/lattie-core.exe" --version | grep -q -- "${VERSION}"
+          # SHA256SUMS-win：与 mac 的 SHA256SUMS 分开，两个 workflow 各传各的，互不覆盖
+          (cd out && sha256sum *-setup.exe > SHA256SUMS-win && cat SHA256SUMS-win)
+
+      - name: Upload workflow artifact (dry run)
+        if: env.DRY_RUN == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lattie-win-${{ steps.ver.outputs.version }}
+          path: out/*
+          if-no-files-found: error
+
+      - name: Publish release assets
+        if: env.DRY_RUN != 'true'
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          SHA: ${{ steps.ver.outputs.sha }}
+          NAME: ${{ steps.ver.outputs.name }}
+        run: |
+          set -euo pipefail
+          TAG="v${VERSION}"
+          if [ "$CHANNEL" = stable ]; then KIND="正式版"; FLAGS=(--latest); else KIND="测试预发布版"; FLAGS=(--prerelease --latest=false); fi
+          NOTES="${NAME} ${VERSION}（${KIND}）
+          - Windows x64（NSIS 安装包，未做代码签名；SmartScreen 提示时点「更多信息 → 仍要运行」）
+          - 源码：windword-labs/lattie@${SHA} (${SOURCE_REF})"
+          upload() { gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" out/*-setup.exe out/*.blockmap out/*.yml out/SHA256SUMS-win; }
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            # mac 已创建：只追加，不加 --clobber，绝不覆盖已有附件
+            upload
+          elif ! gh release create "$TAG" --repo "$GITHUB_REPOSITORY" "${FLAGS[@]}" --title "${NAME} ${VERSION}" --notes "$NOTES" \
+              out/*-setup.exe out/*.blockmap out/*.yml out/SHA256SUMS-win; then
+            # 与 mac 同时创建而撞车：Release 现在已存在，改为追加
+            gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null
+            upload
+          fi
