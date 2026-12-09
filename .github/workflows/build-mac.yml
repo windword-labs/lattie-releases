@@ -106,9 +106,13 @@ jobs:
           fi
           VERSION="${BASE}-beta.${N}"
           fi
+          # Release 可能已由 build-win.yml 先创建（只含 Windows 附件）；已有 mac 附件才算重复
           if gh release view "v${VERSION}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "release v${VERSION} already exists" >&2
-            exit 1
+            MAC="$(gh release view "v${VERSION}" --repo "$GITHUB_REPOSITORY" --json assets --jq '[.assets[].name | select(endswith("-mac.yml"))] | length')"
+            if [ "$MAC" != 0 ]; then
+              echo "release v${VERSION} already exists" >&2
+              exit 1
+            fi
           fi
           {
             echo "sha=$SHA"
@@ -273,9 +277,15 @@ jobs:
           NOTES="${NAME} ${VERSION}（${KIND}）
           - macOS Apple 芯片（arm64），Developer ID 签名并公证
           - 源码：windword-labs/lattie@${SHA} (${SOURCE_REF})"
-          gh release create "v${VERSION}" --repo "$GITHUB_REPOSITORY" \
-            "${FLAGS[@]}" --title "${NAME} ${VERSION}" --notes "$NOTES" \
-            out/*.dmg out/*.zip out/*.blockmap out/*-mac.yml out/SHA256SUMS
+          # Release 已由 build-win.yml 先创建就只追加 mac 附件（不覆盖），否则新建
+          if gh release view "v${VERSION}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "v${VERSION}" --repo "$GITHUB_REPOSITORY" \
+              out/*.dmg out/*.zip out/*.blockmap out/*-mac.yml out/SHA256SUMS
+          else
+            gh release create "v${VERSION}" --repo "$GITHUB_REPOSITORY" \
+              "${FLAGS[@]}" --title "${NAME} ${VERSION}" --notes "$NOTES" \
+              out/*.dmg out/*.zip out/*.blockmap out/*-mac.yml out/SHA256SUMS
+          fi
 
       - name: Cleanup keychain
         if: always()
