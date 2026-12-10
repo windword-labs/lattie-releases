@@ -1,12 +1,12 @@
 name: Build Lattie Windows
 
-# 拉取私有仓库 windword-labs/lattie，构建 Windows x64（NSIS 安装包，不做代码签名），与 build-mac.yml 并列。
-# channel=beta（默认）：独立应用「Lattie Beta」（electron-builder.beta.yml），版本 <base>-beta.N，prerelease，通道文件 beta.yml
-# channel=stable：正式版「Lattie」（electron-builder.yml），版本取输入 version（X.Y.Z），tag vX.Y.Z，latest，通道文件 latest.yml
+# 拉取私有仓库 windword-labs/lattie，基于 Wails v3.1.0 构建 Windows x64（NSIS 安装包，不做代码签名），与 build-mac.yml 并列。
+# channel=beta（默认）：独立应用「Lattie Beta」，版本 <base>-beta.N，prerelease，清单文件 beta-win.json
+# channel=stable：正式版「Lattie」，版本取输入 version（X.Y.Z），tag vX.Y.Z，latest，清单文件 stable-win.json
 # Windows 与 mac 共用同一个 tag / Release：Release 已存在（mac 先发）就只追加 Windows 附件，不存在就创建；绝不覆盖、不删除已有附件。
 #   beta 序号 beta 留空时 = 该 base 下已有的最大序号（即加入 mac 已创建的 Release）；Release 还不存在时必须显式给 beta（或先跑 mac）。
 # dry_run=true：只构建并把产物传为 workflow artifact，不创建 / 修改任何 Release（beta 序号缺省为 1，仅用于命名）。
-# 版本由 tag / 输入决定，不改 package.json；构建时注入 -c.extraMetadata.version 与 lattie-core 的 LATTIE_VERSION。
+# 版本由 tag / 输入决定，不改 package.json；构建时通过 -ldflags 同步注入 Wails 桌面端与独立 CLI 的 version / commit。
 run-name: Lattie Win ${{ github.event.client_payload.channel || inputs.channel || 'beta' }} ${{ github.event.client_payload.source_ref || inputs.source_ref || 'main' }}${{ inputs.dry_run && ' (dry run)' || '' }}
 
 on:
@@ -61,8 +61,6 @@ jobs:
       VERSION_INPUT: ${{ github.event.client_payload.version || inputs.version }}
       DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
       GH_TOKEN: ${{ github.token }}
-      # 不做代码签名：不让 electron-builder 去找证书
-      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
     steps:
       - name: Check secrets
         env:
@@ -117,23 +115,23 @@ jobs:
           fi
           # 同一 Release 上已有 Windows 附件就拒绝（不重复发版）
           if [ "$DRY_RUN" != true ] && gh release view "v${VERSION}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            WIN="$(gh release view "v${VERSION}" --repo "$GITHUB_REPOSITORY" --json assets --jq '[.assets[].name | select(endswith("-setup.exe"))] | length')"
+            WIN="$(gh release view "v${VERSION}" --repo "$GITHUB_REPOSITORY" --json assets --jq '[.assets[].name | select(endswith("-setup.exe") or endswith("-win.json"))] | length')"
             if [ "$WIN" != 0 ]; then echo "release v${VERSION} 已有 Windows 附件" >&2; exit 1; fi
           fi
+          test -f apps/desktop/scripts/package-win.mjs || { echo "源码缺少 apps/desktop/scripts/package-win.mjs" >&2; exit 1; }
           if [ "$CHANNEL" = beta ]; then
-            test -f apps/desktop/electron-builder.beta.yml || { echo "源码缺少 apps/desktop/electron-builder.beta.yml" >&2; exit 1; }
-            CONFIG=electron-builder.beta.yml; PREFIX=Lattie-Beta; NAME="Lattie Beta"; YML=beta.yml
+            PREFIX=Lattie-Beta; NAME="Lattie Beta"; EXE="lattie-beta.exe"; MANIFEST="beta-win.json"
           else
-            CONFIG=electron-builder.yml; PREFIX=Lattie; NAME="Lattie"; YML=latest.yml
+            PREFIX=Lattie; NAME="Lattie"; EXE="lattie.exe"; MANIFEST="stable-win.json"
           fi
           {
             echo "sha=$SHA"
             echo "short_sha=$SHORT_SHA"
             echo "version=$VERSION"
-            echo "config=$CONFIG"
             echo "prefix=$PREFIX"
             echo "name=$NAME"
-            echo "yml=$YML"
+            echo "exe=$EXE"
+            echo "manifest=$MANIFEST"
           } >> "$GITHUB_OUTPUT"
           echo "Building ${NAME} ${VERSION} (${CHANNEL}, win x64, dry_run=${DRY_RUN}) from ${SHA}"
 
@@ -147,56 +145,77 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version-file: source/apps/core/go.mod
-          cache-dependency-path: source/apps/core/go.sum
+          go-version-file: source/go.mod
+          cache-dependency-path: source/go.sum
+
+      - name: Setup NSIS and wails3 CLI
+        run: |
+          set -euo pipefail
+          if ! command -v makensis >/dev/null 2>&1; then
+            if [ -x "/c/Program Files (x86)/NSIS/makensis.exe" ]; then
+              echo 'C:\Program Files (x86)\NSIS' >> "$GITHUB_PATH"
+              export PATH="/c/Program Files (x86)/NSIS:$PATH"
+            else
+              choco install -y nsis
+              echo 'C:\Program Files (x86)\NSIS' >> "$GITHUB_PATH"
+              export PATH="/c/Program Files (x86)/NSIS:$PATH"
+            fi
+          fi
+          makensis -VERSION
+          # 用于生成 Windows .ico 与 .syso（嵌入应用图标与清单）
+          go install github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0
+          wails3 version
 
       - name: Install dependencies
         working-directory: source
         run: pnpm install --frozen-lockfile
 
       - name: Build
-        working-directory: source/apps/desktop
+        working-directory: source
         env:
           VERSION: ${{ steps.ver.outputs.version }}
-          CONFIG: ${{ steps.ver.outputs.config }}
           SHORT_SHA: ${{ steps.ver.outputs.short_sha }}
           NODE_OPTIONS: --max-old-space-size=4096
         run: |
           set -euo pipefail
-          pnpm run typecheck
-          pnpm exec electron-vite build
-          # Go 核心：原生构建 windows/amd64 的 core-bin/lattie-core.exe，由 win.extraResources 放进 resources/bin
-          LATTIE_VERSION="${VERSION}" LATTIE_COMMIT="${SHORT_SHA}" node scripts/build-core.mjs
-          ./core-bin/lattie-core.exe --version | tee core-version.txt
-          grep -q -- "${VERSION}" core-version.txt
-          # beta 构建写入 publish.channel=beta：生成 beta.yml，且 app-update.yml 带 channel: beta；stable 生成 latest.yml
-          EXTRA=()
-          if [ "$CHANNEL" = beta ]; then EXTRA+=(-c.publish.channel=beta); fi
-          pnpm exec electron-builder --win --x64 --publish never --config "${CONFIG}" \
-            -c.extraMetadata.version="${VERSION}" ${EXTRA[@]+"${EXTRA[@]}"}
+          pnpm -F @lattie/desktop-frontend typecheck
+          node apps/desktop/scripts/package-win.mjs \
+            --channel "${CHANNEL}" \
+            --version "${VERSION}" \
+            --commit "${SHORT_SHA}" \
+            --release-base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}"
 
       - name: Collect and verify artifacts
         env:
           VERSION: ${{ steps.ver.outputs.version }}
+          SHORT_SHA: ${{ steps.ver.outputs.short_sha }}
           PREFIX: ${{ steps.ver.outputs.prefix }}
-          YML: ${{ steps.ver.outputs.yml }}
+          EXE: ${{ steps.ver.outputs.exe }}
+          MANIFEST: ${{ steps.ver.outputs.manifest }}
         run: |
           set -euo pipefail
           D="source/apps/desktop/dist"
           ls -la "$D"
+          SETUP_NAME="${PREFIX}-${VERSION}-x64-setup.exe"
           mkdir -p out
-          cp "$D/${PREFIX}-${VERSION}-x64-setup.exe" "$D/${PREFIX}-${VERSION}-x64-setup.exe.blockmap" "$D/$YML" out/
-          # electron-updater 按 yml 里的 url 下载附件：必须与实际上传的文件名完全一致
-          for f in $(sed -nE 's/^ *(- )?(url|path): (.+)$/\3/p' "out/$YML" | sort -u); do
-            test -f "out/$f" || { echo "yml 引用的 $f 不在附件中" >&2; exit 1; }
-          done
-          grep -q "^version: ${VERSION}$" "out/$YML"
-          # 未签名：app-update.yml 不得带 publisherName（否则 electron-updater 会校验签名而拒绝更新）
-          U="$D/win-unpacked/resources/app-update.yml"
-          cat "$U"
-          if grep -q publisherName "$U"; then echo "app-update.yml 不应含 publisherName" >&2; exit 1; fi
-          if [ "$CHANNEL" = beta ]; then grep -q '^channel: beta$' "$U"; fi
-          "$D/win-unpacked/resources/bin/lattie-core.exe" --version | grep -q -- "${VERSION}"
+          cp "$D/${SETUP_NAME}" "$D/${MANIFEST}" out/
+          cat "out/${MANIFEST}"
+
+          # 验证桌面端 exe 与独立 CLI 存在且版本输出正确
+          test -s "$D/win-stage/${EXE}"
+          "$D/win-stage/bin/lattie.exe" --version | tee cli-version.txt
+          grep -Fq "${VERSION} (${SHORT_SHA})" cli-version.txt
+
+          # 校验 JSON 清单字段与实际安装包严格一致
+          ACTUAL_SHA="$(sha256sum "out/${SETUP_NAME}" | awk '{print $1}')"
+          ACTUAL_SIZE="$(node -e "console.log(require('fs').statSync(process.argv[1]).size)" "out/${SETUP_NAME}")"
+          EXPECTED_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/${SETUP_NAME}"
+          test "$(jq -r '.version' "out/${MANIFEST}")" = "${VERSION}"
+          test "$(jq -r '.file' "out/${MANIFEST}")" = "${SETUP_NAME}"
+          test "$(jq -r '.url' "out/${MANIFEST}")" = "${EXPECTED_URL}"
+          test "$(jq -r '.sha256' "out/${MANIFEST}")" = "${ACTUAL_SHA}"
+          test "$(jq -r '.size' "out/${MANIFEST}")" = "${ACTUAL_SIZE}"
+
           # SHA256SUMS-win：与 mac 的 SHA256SUMS 分开，两个 workflow 各传各的，互不覆盖
           (cd out && sha256sum *-setup.exe > SHA256SUMS-win && cat SHA256SUMS-win)
 
@@ -219,14 +238,14 @@ jobs:
           TAG="v${VERSION}"
           if [ "$CHANNEL" = stable ]; then KIND="正式版"; FLAGS=(--latest); else KIND="测试预发布版"; FLAGS=(--prerelease --latest=false); fi
           NOTES="${NAME} ${VERSION}（${KIND}）
-          - Windows x64（NSIS 安装包，未做代码签名；SmartScreen 提示时点「更多信息 → 仍要运行」）
+          - Windows x64（Wails v3 + NSIS 安装包，未做代码签名；SmartScreen 提示时点「更多信息 → 仍要运行」）
           - 源码：windword-labs/lattie@${SHA} (${SOURCE_REF})"
-          upload() { gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" out/*-setup.exe out/*.blockmap out/*.yml out/SHA256SUMS-win; }
+          upload() { gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" out/*-setup.exe out/*-win.json out/SHA256SUMS-win; }
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             # mac 已创建：只追加，不加 --clobber，绝不覆盖已有附件
             upload
           elif ! gh release create "$TAG" --repo "$GITHUB_REPOSITORY" "${FLAGS[@]}" --title "${NAME} ${VERSION}" --notes "$NOTES" \
-              out/*-setup.exe out/*.blockmap out/*.yml out/SHA256SUMS-win; then
+              out/*-setup.exe out/*-win.json out/SHA256SUMS-win; then
             # 与 mac 同时创建而撞车：Release 现在已存在，改为追加
             gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null
             upload
