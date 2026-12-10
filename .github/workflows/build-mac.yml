@@ -337,11 +337,17 @@ jobs:
           "$CLI" --version | tee cli-version.txt
           grep -Fq "${VERSION} (${SHORT_SHA})" cli-version.txt
 
-          # 验证随包二进制（uv / ffmpeg / ffprobe）存在且签名有效
-          for bin in uv ffmpeg ffprobe; do
+          # 验证随包二进制签名：uv 必选；当源码含 build-ffmpeg.sh 时 ffmpeg/ffprobe 必选，否则仅在存在时校验
+          test -x "chk/${APP}/Contents/Resources/bin/uv" || { echo "missing bundled binary: uv" >&2; exit 1; }
+          codesign --verify --strict --verbose=2 "chk/${APP}/Contents/Resources/bin/uv"
+          for bin in ffmpeg ffprobe; do
             BIN_PATH="chk/${APP}/Contents/Resources/bin/${bin}"
-            test -x "${BIN_PATH}" || { echo "missing bundled binary: ${BIN_PATH}" >&2; exit 1; }
-            codesign --verify --strict --verbose=2 "${BIN_PATH}"
+            if [ -f "source/apps/desktop/scripts/build-ffmpeg.sh" ]; then
+              test -x "${BIN_PATH}" || { echo "missing bundled binary: ${BIN_PATH}" >&2; exit 1; }
+              codesign --verify --strict --verbose=2 "${BIN_PATH}"
+            elif [ -e "${BIN_PATH}" ]; then
+              codesign --verify --strict --verbose=2 "${BIN_PATH}"
+            fi
           done
 
       - name: Publish release
