@@ -1,10 +1,10 @@
 name: Build Lattie Mac
 
-# 拉取私有仓库 windword-labs/lattie，构建 mac arm64（Developer ID 签名 + 公证），
-# channel=beta（默认）：独立应用「Lattie Beta」（electron-builder.beta.yml），版本 <base>-beta.N，发布为 prerelease
+# 拉取私有仓库 windword-labs/lattie，基于 Wails v3.1.0 构建 macOS arm64（Developer ID 签名 + 公证），
+# channel=beta（默认）：独立应用「Lattie Beta」，版本 <base>-beta.N，发布为 prerelease，清单 beta-mac.json
 #   beta 的 base = 本仓库最新正式版 tag vX.Y.Z 的下一个 patch；没有正式版 tag 时取源码 apps/desktop/package.json 的 version
-# channel=stable：正式版「Lattie」（electron-builder.yml），版本取输入 version（X.Y.Z），tag vX.Y.Z，发布为 latest；tag 已存在则失败
-# 版本由 tag / 输入决定，不改 package.json；构建时注入 -c.extraMetadata.version 与 lattie-core 的 LATTIE_VERSION
+# channel=stable：正式版「Lattie」，版本取输入 version（X.Y.Z），tag vX.Y.Z，发布为 latest，清单 stable-mac.json；tag 已存在则失败
+# 版本由 tag / 输入决定，不改 package.json；构建时通过 -ldflags 同步注入 Wails 桌面端与独立 CLI 的 version / commit
 run-name: Lattie Mac ${{ github.event.client_payload.channel || inputs.channel || 'beta' }} ${{ github.event.client_payload.source_ref || inputs.source_ref || 'main' }}
 
 on:
@@ -87,50 +87,48 @@ jobs:
             [[ "${VERSION_INPUT:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "stable 需要输入 version（X.Y.Z），当前: '${VERSION_INPUT:-}'" >&2; exit 1; }
             VERSION="$VERSION_INPUT"
           else
-          # base：最新正式版 tag 的下一个 patch；没有正式版时用 package.json 的 version（去掉后缀）
-          LATEST_STABLE="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 200 --json tagName --jq '.[].tagName' \
-            | sed -nE 's/^v([0-9]+\.[0-9]+\.[0-9]+)$/\1/p' | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)"
-          if [ -n "$LATEST_STABLE" ]; then
-            IFS=. read -r MA MI PA <<< "$LATEST_STABLE"
-            BASE="${MA}.${MI}.$((PA + 1))"
-          else
-            BASE="$(node -p "require('./apps/desktop/package.json').version" | sed -E 's/-.*$//')"
-          fi
-          if [ -n "${BETA_INPUT:-}" ]; then
-            [[ "$BETA_INPUT" =~ ^[1-9][0-9]*$ ]] || { echo "beta must be a positive integer" >&2; exit 1; }
-            N="$BETA_INPUT"
-          else
-            LAST="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 200 --json tagName --jq '.[].tagName' \
-              | sed -nE "s/^v${BASE//./\\.}-beta\.([0-9]+)$/\1/p" | sort -n | tail -1)"
-            N=$(( ${LAST:-0} + 1 ))
-          fi
-          VERSION="${BASE}-beta.${N}"
+            # base：最新正式版 tag 的下一个 patch；没有正式版时用 package.json 的 version（去掉后缀）
+            LATEST_STABLE="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 200 --json tagName --jq '.[].tagName' \
+              | sed -nE 's/^v([0-9]+\.[0-9]+\.[0-9]+)$/\1/p' | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)"
+            if [ -n "$LATEST_STABLE" ]; then
+              IFS=. read -r MA MI PA <<< "$LATEST_STABLE"
+              BASE="${MA}.${MI}.$((PA + 1))"
+            else
+              BASE="$(node -p "require('./apps/desktop/package.json').version" | sed -E 's/-.*$//')"
+            fi
+            if [ -n "${BETA_INPUT:-}" ]; then
+              [[ "$BETA_INPUT" =~ ^[1-9][0-9]*$ ]] || { echo "beta must be a positive integer" >&2; exit 1; }
+              N="$BETA_INPUT"
+            else
+              LAST="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 200 --json tagName --jq '.[].tagName' \
+                | sed -nE "s/^v${BASE//./\\.}-beta\.([0-9]+)$/\1/p" | sort -n | tail -1)"
+              N=$(( ${LAST:-0} + 1 ))
+            fi
+            VERSION="${BASE}-beta.${N}"
           fi
           # Release 可能已由 build-win.yml 先创建（只含 Windows 附件）；已有 mac 附件才算重复
           if gh release view "v${VERSION}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            MAC="$(gh release view "v${VERSION}" --repo "$GITHUB_REPOSITORY" --json assets --jq '[.assets[].name | select(endswith("-mac.yml"))] | length')"
+            MAC="$(gh release view "v${VERSION}" --repo "$GITHUB_REPOSITORY" --json assets --jq '[.assets[].name | select(endswith("-mac.json") or endswith("-mac.yml"))] | length')"
             if [ "$MAC" != 0 ]; then
-              echo "release v${VERSION} already exists" >&2
+              echo "release v${VERSION} already exists with macOS assets" >&2
               exit 1
             fi
+          fi
+          test -f apps/desktop/scripts/package-mac.mjs || { echo "源码缺少 apps/desktop/scripts/package-mac.mjs" >&2; exit 1; }
+          if [ "$CHANNEL" = beta ]; then
+            PREFIX=Lattie-Beta; APP="Lattie Beta.app"; NAME="Lattie Beta"; BUNDLE_ID="com.lattie.app.beta"; MANIFEST="beta-mac.json"
+          else
+            PREFIX=Lattie; APP="Lattie.app"; NAME="Lattie"; BUNDLE_ID="com.lattie.app"; MANIFEST="stable-mac.json"
           fi
           {
             echo "sha=$SHA"
             echo "short_sha=$SHORT_SHA"
             echo "version=$VERSION"
-          } >> "$GITHUB_OUTPUT"
-          if [ "$CHANNEL" = beta ]; then
-            # Lattie Beta 是与正式版并存的独立应用；源码需包含 beta 打包配置
-            test -f apps/desktop/electron-builder.beta.yml || { echo "源码缺少 apps/desktop/electron-builder.beta.yml" >&2; exit 1; }
-            CONFIG=electron-builder.beta.yml; PREFIX=Lattie-Beta; APP="Lattie Beta.app"; NAME="Lattie Beta"
-          else
-            CONFIG=electron-builder.yml; PREFIX=Lattie; APP="Lattie.app"; NAME="Lattie"
-          fi
-          {
-            echo "config=$CONFIG"
             echo "prefix=$PREFIX"
             echo "app=$APP"
             echo "name=$NAME"
+            echo "bundle_id=$BUNDLE_ID"
+            echo "manifest=$MANIFEST"
           } >> "$GITHUB_OUTPUT"
           echo "Building ${NAME} ${VERSION} (${CHANNEL}) from ${SHA}"
 
@@ -154,17 +152,14 @@ jobs:
           rm -f "${CERT_PATH}"
           KEYCHAIN_PATH="${HOME}/Library/Keychains/${KEYCHAIN_NAME}"
           test -f "${KEYCHAIN_PATH}"
-          # 不导出 CSC_LINK：让 electron-builder 直接从这个 keychain 找 Developer ID 身份
-          echo "CSC_KEYCHAIN=${KEYCHAIN_PATH}" >> "${GITHUB_ENV}"
           security find-identity -v -p codesigning "${KEYCHAIN_NAME}" | sed -E 's/[0-9A-F]{40}/<hash>/'
-          # p12 可能含多个签名身份（Apple Development 等）；只接受 Developer ID Application，并显式指定给 electron-builder
+          # p12 可能含多个签名身份（Apple Development 等）；只接受 Developer ID Application
           IDENTITY="$(security find-identity -v -p codesigning "${KEYCHAIN_NAME}" | sed -nE 's/.*"(Developer ID Application: [^"]+)".*/\1/p' | head -1)"
           if [ -z "${IDENTITY}" ]; then
             echo "::error::p12 中没有 Developer ID Application 身份，无法公证分发"
             exit 1
           fi
-          # electron-builder 的 CSC_NAME 不带 "Developer ID Application: " 前缀
-          echo "CSC_NAME=${IDENTITY#Developer ID Application: }" >> "${GITHUB_ENV}"
+          echo "APPLE_SIGN_IDENTITY=${IDENTITY}" >> "${GITHUB_ENV}"
 
       - uses: pnpm/action-setup@v4
         with:
@@ -176,8 +171,8 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version-file: source/apps/core/go.mod
-          cache-dependency-path: source/apps/core/go.sum
+          go-version-file: source/go.mod
+          cache-dependency-path: source/go.sum
 
       - name: Install dependencies
         working-directory: source
@@ -203,68 +198,151 @@ jobs:
           ./core-bin/ffmpeg -hide_banner -encoders | grep -q h264_videotoolbox
 
       - name: Build, sign and notarize
-        working-directory: source/apps/desktop
+        working-directory: source
         env:
           VERSION: ${{ steps.ver.outputs.version }}
-          CONFIG: ${{ steps.ver.outputs.config }}
           SHORT_SHA: ${{ steps.ver.outputs.short_sha }}
+          PREFIX: ${{ steps.ver.outputs.prefix }}
+          APP: ${{ steps.ver.outputs.app }}
+          NAME: ${{ steps.ver.outputs.name }}
+          MANIFEST: ${{ steps.ver.outputs.manifest }}
           NODE_OPTIONS: --max-old-space-size=4096
         run: |
           set -euo pipefail
-          pnpm run typecheck
-          pnpm exec electron-vite build
-          # Go 核心：写入 core-bin/lattie-core，由 extraResources 打进 Contents/Resources/bin，electron-builder 一并签名
-          LATTIE_VERSION="${VERSION}" LATTIE_COMMIT="${SHORT_SHA}" GOOS=darwin GOARCH=arm64 node scripts/build-core.mjs
-          test "$(./core-bin/lattie-core --version | grep -c -- "${VERSION}")" -ge 1
-          # beta 构建写入 publish.channel=beta：生成 beta-mac.yml，且 app-update.yml 带 channel: beta
-          # stable 不设 channel：生成 latest-mac.yml
-          EXTRA=()
-          if [ "$CHANNEL" = beta ]; then EXTRA+=(-c.publish.channel=beta); fi
-          pnpm exec electron-builder --mac --arm64 --publish never --config "${CONFIG}" \
-            -c.extraMetadata.version="${VERSION}" ${EXTRA[@]+"${EXTRA[@]}"}
+          pnpm -F @lattie/desktop-frontend typecheck
+          # 1. 构建前端、准备独立 CLI + uv、编译 Wails v3 二进制、组装并签名 .app、生成待公证 .zip（先跳过 .dmg）
+          node apps/desktop/scripts/package-mac.mjs \
+            --channel "${CHANNEL}" \
+            --version "${VERSION}" \
+            --commit "${SHORT_SHA}" \
+            --sign-identity "${APPLE_SIGN_IDENTITY}" \
+            --release-base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}" \
+            --no-dmg
+
+          DIST="apps/desktop/dist"
+          APP_PATH="${DIST}/${APP}"
+          ZIP_NAME="${PREFIX}-${VERSION}-arm64.zip"
+          ZIP_PATH="${DIST}/${ZIP_NAME}"
+          DMG_NAME="${PREFIX}-${VERSION}-arm64.dmg"
+          DMG_PATH="${DIST}/${DMG_NAME}"
+
+          # 2. 提交 Apple 公证并等待结果
+          NOTARY_JSON="$(xcrun notarytool submit "${ZIP_PATH}" \
+            --apple-id "${APPLE_ID}" \
+            --password "${APPLE_APP_SPECIFIC_PASSWORD}" \
+            --team-id "${APPLE_TEAM_ID}" \
+            --wait \
+            --output-format json)"
+          echo "${NOTARY_JSON}"
+          STATUS="$(printf '%s' "${NOTARY_JSON}" | jq -r '.status // empty')"
+          SUBMISSION_ID="$(printf '%s' "${NOTARY_JSON}" | jq -r '.id // empty')"
+          if [ "${STATUS}" != "Accepted" ]; then
+            echo "::error::Apple notarization failed with status: ${STATUS:-unknown}"
+            if [ -n "${SUBMISSION_ID}" ]; then
+              xcrun notarytool log "${SUBMISSION_ID}" \
+                --apple-id "${APPLE_ID}" \
+                --password "${APPLE_APP_SPECIFIC_PASSWORD}" \
+                --team-id "${APPLE_TEAM_ID}" || true
+            fi
+            exit 1
+          fi
+
+          # 3. 给 .app 装订公证票据
+          xcrun stapler staple "${APP_PATH}"
+          xcrun stapler validate "${APP_PATH}"
+
+          # 4. 用已装订票据的 .app 重打最终 .zip（供 updater_darwin.go ditto -xk）和 .dmg
+          rm -f "${ZIP_PATH}" "${DMG_PATH}"
+          ditto -c -k --sequesterRsrc --keepParent "${APP_PATH}" "${ZIP_PATH}"
+
+          DMG_STAGE="${DIST}/.dmg-stage"
+          rm -rf "${DMG_STAGE}"
+          mkdir -p "${DMG_STAGE}"
+          ditto "${APP_PATH}" "${DMG_STAGE}/${APP}"
+          ln -s /Applications "${DMG_STAGE}/Applications"
+          hdiutil create -volname "${NAME}" -srcfolder "${DMG_STAGE}" -ov -format UDZO "${DMG_PATH}"
+          rm -rf "${DMG_STAGE}"
+
+          # 5. 以最终 .zip 的 sha256 和 size 重写 {beta|stable}-mac.json，保证与线上附件严格一致
+          ZIP_SHA="$(shasum -a 256 "${ZIP_PATH}" | awk '{print $1}')"
+          ZIP_SIZE="$(stat -f%z "${ZIP_PATH}")"
+          RELEASE_DATE="$(date -u +%Y-%m-%dT%H:%M:%S.000Z)"
+          jq -n \
+            --arg version "${VERSION}" \
+            --arg url "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/${ZIP_NAME}" \
+            --arg file "${ZIP_NAME}" \
+            --arg sha256 "${ZIP_SHA}" \
+            --argjson size "${ZIP_SIZE}" \
+            --arg release_date "${RELEASE_DATE}" \
+            '{version: $version, url: $url, file: $file, sha256: $sha256, size: $size, release_date: $release_date}' \
+            > "${DIST}/${MANIFEST}"
 
       - name: Collect artifacts
         id: pkg
         env:
           VERSION: ${{ steps.ver.outputs.version }}
           PREFIX: ${{ steps.ver.outputs.prefix }}
+          MANIFEST: ${{ steps.ver.outputs.manifest }}
         run: |
           set -euo pipefail
           mkdir -p out
           D="source/apps/desktop/dist"
-          cp "$D/${PREFIX}-${VERSION}-arm64.dmg" "$D/${PREFIX}-${VERSION}-arm64.zip" \
-             "$D/${PREFIX}-${VERSION}-arm64.zip.blockmap" "$D/${PREFIX}-${VERSION}-arm64.dmg.blockmap" out/
-          if [ "$CHANNEL" = beta ]; then YML=beta-mac.yml; else YML=latest-mac.yml; fi
-          cp "$D/$YML" out/
-          # electron-updater 按 yml 里的 url 下载附件：必须与实际上传的文件名完全一致
-          for f in $(sed -nE 's/^ *(- )?(url|path): (.+)$/\3/p' "out/$YML" | sort -u); do
-            test -f "out/$f" || { echo "yml 引用的 $f 不在附件中" >&2; exit 1; }
-          done
-          grep -q "^version: ${VERSION}$" "out/$YML"
+          ZIP_NAME="${PREFIX}-${VERSION}-arm64.zip"
+          DMG_NAME="${PREFIX}-${VERSION}-arm64.dmg"
+          cp "$D/${DMG_NAME}" "$D/${ZIP_NAME}" "$D/${MANIFEST}" out/
+          cat "out/${MANIFEST}"
+
+          # 校验 JSON 清单字段与实际 .zip 文件严格一致
+          ACTUAL_SHA="$(shasum -a 256 "out/${ZIP_NAME}" | awk '{print $1}')"
+          ACTUAL_SIZE="$(stat -f%z "out/${ZIP_NAME}")"
+          EXPECTED_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/${ZIP_NAME}"
+          test "$(jq -r '.version' "out/${MANIFEST}")" = "${VERSION}"
+          test "$(jq -r '.file' "out/${MANIFEST}")" = "${ZIP_NAME}"
+          test "$(jq -r '.url' "out/${MANIFEST}")" = "${EXPECTED_URL}"
+          test "$(jq -r '.sha256' "out/${MANIFEST}")" = "${ACTUAL_SHA}"
+          test "$(jq -r '.size' "out/${MANIFEST}")" = "${ACTUAL_SIZE}"
+
           (cd out && shasum -a 256 *.dmg *.zip > SHA256SUMS && cat SHA256SUMS)
 
       - name: Verify signature and notarization
         env:
           VERSION: ${{ steps.ver.outputs.version }}
+          SHORT_SHA: ${{ steps.ver.outputs.short_sha }}
           PREFIX: ${{ steps.ver.outputs.prefix }}
           APP: ${{ steps.ver.outputs.app }}
+          NAME: ${{ steps.ver.outputs.name }}
+          BUNDLE_ID: ${{ steps.ver.outputs.bundle_id }}
         run: |
           set -euo pipefail
-          # electron-builder 只公证并 staple .app（dmg/zip 内的 app 已带票据）；dmg 本身不单独公证
-          mkdir -p chk && ditto -x -k "out/${PREFIX}-${VERSION}-arm64.zip" chk
+          # 按 updater_darwin.go 的真实解压方式（ditto -x -k）验证 .zip 内的 .app
+          rm -rf chk && mkdir -p chk && ditto -x -k "out/${PREFIX}-${VERSION}-arm64.zip" chk
           xcrun stapler validate "chk/${APP}"
           codesign --verify --deep --strict --verbose=2 "chk/${APP}"
           spctl -a -t exec -vv "chk/${APP}"
-          /usr/libexec/PlistBuddy -c "Print CFBundleIdentifier" "chk/${APP}/Contents/Info.plist"
+
+          test "$(/usr/libexec/PlistBuddy -c "Print CFBundleIdentifier" "chk/${APP}/Contents/Info.plist")" = "${BUNDLE_ID}"
           test "$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" "chk/${APP}/Contents/Info.plist")" = "${VERSION}"
-          # Go 核心：已签名（Developer ID + hardened runtime）且版本正确
-          CORE="chk/${APP}/Contents/Resources/bin/lattie-core"
-          codesign --verify --strict --verbose=2 "$CORE"
-          codesign -dv --verbose=2 "$CORE" 2>&1 | tee core-sign.txt
-          grep -q "Authority=Developer ID Application" core-sign.txt
-          grep -Eq "flags=.*runtime" core-sign.txt
-          "$CORE" --version
-          "$CORE" --version | grep -q -- "${VERSION}"
+
+          # 验证桌面端主程序版本输出
+          MAIN_BIN="chk/${APP}/Contents/MacOS/${NAME}"
+          "${MAIN_BIN}" --version | tee desktop-version.txt
+          grep -Fq "${VERSION} (${SHORT_SHA})" desktop-version.txt
+
+          # 验证独立 CLI：Developer ID + hardened runtime + 版本输出正确
+          CLI="chk/${APP}/Contents/Resources/bin/lattie"
+          codesign --verify --strict --verbose=2 "$CLI"
+          codesign -dv --verbose=2 "$CLI" 2>&1 | tee cli-sign.txt
+          grep -q "Authority=Developer ID Application" cli-sign.txt
+          grep -Eq "flags=.*runtime" cli-sign.txt
+          "$CLI" --version | tee cli-version.txt
+          grep -Fq "${VERSION} (${SHORT_SHA})" cli-version.txt
+
+          # 验证随包二进制（uv / ffmpeg / ffprobe）存在且签名有效
+          for bin in uv ffmpeg ffprobe; do
+            BIN_PATH="chk/${APP}/Contents/Resources/bin/${bin}"
+            test -x "${BIN_PATH}" || { echo "missing bundled binary: ${BIN_PATH}" >&2; exit 1; }
+            codesign --verify --strict --verbose=2 "${BIN_PATH}"
+          done
 
       - name: Publish release
         env:
@@ -273,18 +351,20 @@ jobs:
           NAME: ${{ steps.ver.outputs.name }}
         run: |
           set -euo pipefail
+          TAG="v${VERSION}"
           if [ "$CHANNEL" = stable ]; then KIND="正式版"; FLAGS=(--latest); else KIND="测试预发布版"; FLAGS=(--prerelease --latest=false); fi
           NOTES="${NAME} ${VERSION}（${KIND}）
-          - macOS Apple 芯片（arm64），Developer ID 签名并公证
+          - macOS Apple 芯片（arm64，Wails v3），Developer ID 签名并公证
           - 源码：windword-labs/lattie@${SHA} (${SOURCE_REF})"
+          upload() { gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" out/*.dmg out/*.zip out/*-mac.json out/SHA256SUMS; }
           # Release 已由 build-win.yml 先创建就只追加 mac 附件（不覆盖），否则新建
-          if gh release view "v${VERSION}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "v${VERSION}" --repo "$GITHUB_REPOSITORY" \
-              out/*.dmg out/*.zip out/*.blockmap out/*-mac.yml out/SHA256SUMS
-          else
-            gh release create "v${VERSION}" --repo "$GITHUB_REPOSITORY" \
-              "${FLAGS[@]}" --title "${NAME} ${VERSION}" --notes "$NOTES" \
-              out/*.dmg out/*.zip out/*.blockmap out/*-mac.yml out/SHA256SUMS
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            upload
+          elif ! gh release create "$TAG" --repo "$GITHUB_REPOSITORY" "${FLAGS[@]}" --title "${NAME} ${VERSION}" --notes "$NOTES" \
+              out/*.dmg out/*.zip out/*-mac.json out/SHA256SUMS; then
+            # 与 build-win.yml 同时创建而撞车：Release 现在已存在，改为追加
+            gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null
+            upload
           fi
 
       - name: Cleanup keychain
